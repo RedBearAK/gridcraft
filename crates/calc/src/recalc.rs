@@ -29,6 +29,34 @@ fn index_spills<'a>(batch: usize, on_sheet: usize, areas: impl ExactSizeIterator
     batch > INDEX_SPILLS_FROM && areas.len() > 0 && indexing_pays(areas, on_sheet)
 }
 
+/// The most rounds a pass runs (`Calc::run`): a round figure with no recorded basis or
+/// measurement.
+pub(crate) const ROUNDS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The rounds the last pass on this thread ran, and how many of them followed a round that
+    /// changed an array and left nothing else to calculate, which a test reads.
+    pub(crate) static LAST_ROUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Reads of the clock by `Calc::now` on this thread, which a test reads.
+    pub(crate) static CLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The formula evaluations iterative calculation may spend in one round on this thread, in
+    /// place of [`pass_host::MAX_ITERATION_WORK`], which a test sets lower.
+    pub(crate) static ITERATION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(pass_host::MAX_ITERATION_WORK) };
+}
+
+/// The formula evaluations iterative calculation may spend in one round.
+#[cfg(not(test))]
+fn iteration_work() -> usize {
+    pass_host::MAX_ITERATION_WORK
+}
+
+/// The formula evaluations iterative calculation may spend in one round: [`ITERATION_WORK`].
+#[cfg(test)]
+fn iteration_work() -> usize {
+    ITERATION_WORK.with(std::cell::Cell::get)
+}
+
 mod graph;
 mod pass_host;
 
@@ -251,6 +279,8 @@ impl Calc {
     }
 
     fn now(&self) -> f64 {
+        #[cfg(test)]
+        CLOCK_READS.with(|n| n.set(n.get() + 1));
         if let Some(n) = self.fixed_now {
             return n;
         }
@@ -674,18 +704,73 @@ impl Calc {
         seen.into_iter().collect()
     }
 
-    /// Evaluates the dirty set and writes results (and spills) back.
+    /// Evaluates the dirty set and writes results (and spills) back, in rounds of at most
+    /// [`ROUNDS`]. Each round after the first calculates what reads a change the one before wrote,
+    /// and every dynamic formula with what reads it (`dirty_closure`).
+    ///
+    /// Run until quiet: a round whose write-back changed an array (laid one out, removed or moved
+    /// one, changed its values, blocked it or took its cells over) and left nothing else to
+    /// calculate is followed by one more of every dynamic formula and everything downstream of
+    /// them. Within a round a formula reads the current value of every
+    /// other formula of the round, calculated on demand, but the cells of an array only once it is
+    /// written back. A dynamic formula (INDIRECT, OFFSET) may therefore have read an array's cells
+    /// before the round changed them, and no graph edge leads it to the change. When a pass stops
+    /// before the limit its last round ran every dynamic formula and changed no array, so each one
+    /// read the cells as they end; static readers follow their changes through the graph. Nothing
+    /// is chosen: the rule only decides when to stop. An array that changes in every round (one
+    /// drawn from random numbers, a loop through INDIRECT that doesn't converge) runs to the limit,
+    /// as the rounds did before wherever a static formula reads it.
+    ///
+    /// Iterative calculation runs inside a round (`PassHost::iterate_loops`): the round's loops
+    /// iterate until they converge or reach the maximum count, the round's arrays are written back
+    /// after its last iteration, and the stop rule judges that write-back. One batch per
+    /// calculation: each round that reaches a loop iterates it from the values its members held
+    /// before the calculation (kept by `write_value` when a round first overwrites them), with the
+    /// full count and the full bound on its work (`MAX_ITERATION_WORK`), counting from one and
+    /// judging each iteration against the one before, the first against those values. The last
+    /// round's result stands, so a calculation moves a loop by at most one batch of the maximum
+    /// count however many rounds reach it, as Excel does: a loop that never converges moves by the
+    /// count once per calculation. A loop through a dynamic formula that feeds an array gives the
+    /// array the same values in each round that reaches it with the same inputs, so the rounds go
+    /// quiet. A pass runs at most [`ROUNDS`] rounds of at most the maximum count of iterations
+    /// each. A loop member that is itself an array is the exception: its spill cells are read as
+    /// the round before wrote them, so they move once per round where Excel iterates them as it
+    /// does the anchor, and such a loop runs to the limit (#4470).
+    ///
+    /// Manual calculation's edit pass, which evaluates only the edited formulas, doesn't run until
+    /// quiet: the dynamic formulas run once more after its first round with an array result, laid
+    /// out or not, even one laid out as before, and after that a round that leaves nothing else to
+    /// calculate ends the pass even when it changed an array.
+    ///
+    /// The clock is read once per pass, so `NOW()` and `TODAY()` give every round the same time.
     fn run(&mut self, wb: &mut Workbook, mut dirty: Vec<Key>, full: bool) {
-        let mut dynamic_again = !self.graph.dynamic.is_empty();
+        // Manual calculation's edit pass: an incremental pass in manual mode, which evaluates only
+        // the edited formulas.
+        let edit_pass = !full && wb.calc.mode == CalcMode::Manual;
+        // Not in the edit pass, which keeps the one retry instead.
+        let until_quiet = !edit_pass;
+        // The edit pass retries the dynamic formulas once after the first round with an array
+        // result, because it doesn't run until quiet.
+        let mut dynamic_again = edit_pass && !self.graph.dynamic.is_empty();
         self.last_recalc_cells = 0;
         let mut seen: HashSet<Key> = HashSet::default();
         if !full {
             self.standing = Standing::default();
         }
-        for _round in 0..8 {
+        let now = self.now();
+        // Rounds run, those that followed a quiet round's array change, and whether the last
+        // round changed an array (for the profile line). A round until quiet is counted when it
+        // runs: one scheduled by the last round the limit allows never does.
+        let (mut rounds, mut quiet_rounds, mut changed_last) = (0usize, 0usize, false);
+        let mut next_quiet = false;
+        // Under iterative calculation, what each cell this calculation wrote held before it, kept
+        // when it is first overwritten (`write_back`): each round iterates its loops from there.
+        let mut start: HashMap<Key, Value> = HashMap::default();
+        for _round in 0..ROUNDS {
             if dirty.is_empty() {
                 break;
             }
+            quiet_rounds += usize::from(std::mem::take(&mut next_quiet));
             if !full {
                 // What each formula held before this calculation touched it.
                 for &k in &dirty {
@@ -713,18 +798,19 @@ impl Calc {
                 .iter()
                 .filter_map(|k| wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref()).and_then(|p| p.result_value()).map(|v| (*k, v)))
                 .collect();
-            let now = self.now();
             let mut rng = self.rng;
             let tp = prof_now();
             let (results, spills, cycles) = {
                 let mut host = PassHost::new(wb, &exprs, &mut rng, now).with_python(python);
                 host.standing = Some(&self.standing);
+                host.first_round = _round == 0;
                 host.iterate = wb.calc.iterative;
+                host.start = Some(&start);
                 for k in &dirty {
                     host.calculate(*k);
                 }
                 if host.iterate && !host.members.is_empty() {
-                    let passes = host.iterate_loops(&dirty, wb.calc.max_iterations, wb.calc.max_change);
+                    let passes = host.iterate_loops(&dirty, wb.calc.max_iterations, wb.calc.max_change, iteration_work());
                     if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
                         eprintln!("  iterative calculation: {} passes over {} formulas", passes, host.tainted.len());
                     }
@@ -743,9 +829,13 @@ impl Calc {
                 self.circular.retain(|k| !evaluated.contains(k));
             }
             self.circular.extend(cycles);
-            let mut spill_changes = self.write_back(wb, &dirty, results, &spills);
-            // Formulas with references only known while evaluating (INDIRECT, OFFSET) may have read
-            // a spill area before it was laid out: they are evaluated once more.
+            let iterative = wb.calc.iterative;
+            let (mut spill_changes, array_changed) = self.write_back(wb, &dirty, results, &spills, iterative.then_some(&mut start));
+            rounds += 1;
+            changed_last = array_changed;
+            // Manual calculation's edit pass: formulas with references only known while evaluating
+            // (INDIRECT, OFFSET) may have read a spill area before it was laid out, and are
+            // evaluated once more.
             if dynamic_again && !spills.is_empty() {
                 dynamic_again = false;
                 spill_changes.extend(self.graph.dynamic.iter().copied());
@@ -758,10 +848,24 @@ impl Calc {
             }
             spill_changes.sort_by_key(|(s, c)| (*s, c.row, c.col));
             spill_changes.dedup();
-            if spill_changes.is_empty() {
+            if !spill_changes.is_empty() {
+                dirty = self.dirty_closure(wb, &spill_changes, &[]);
+            } else if until_quiet && array_changed && !self.graph.dynamic.is_empty() {
+                // Every dynamic formula and everything downstream of them (`dirty_closure` adds the
+                // dynamic formulas itself).
+                next_quiet = true;
+                dirty = self.dirty_closure(wb, &[], &[]);
+            } else {
                 break;
             }
-            dirty = self.dirty_closure(wb, &spill_changes, &[]);
+        }
+        #[cfg(test)]
+        LAST_ROUNDS.with(|n| n.set((rounds, quiet_rounds)));
+        if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
+            eprintln!(
+                "  rounds {rounds}, {quiet_rounds} until quiet, {} dynamic formulas, last round changed an array: {changed_last}",
+                self.graph.dynamic.len()
+            );
         }
         // Loops among formulas the run did not evaluate stay listed while they are still formulas.
         // Iterative calculation reports none.
@@ -772,14 +876,21 @@ impl Calc {
         }
     }
 
+    /// Writes a round's results and arrays to the sheets. Returns the formulas to evaluate next
+    /// (the readers of the areas that changed, among others), and whether an array changed: an
+    /// area was removed, filled or taken over, or an anchor turned `#SPILL!` here rather than in
+    /// its evaluation. Under iterative calculation `start` keeps what each cell held before the
+    /// calculation first changed it ([`write_value`]).
     fn write_back(
         &mut self,
         wb: &mut Workbook,
         dirty: &[Key],
         results: HashMap<Key, Value>,
         spills: &HashMap<Key, std::sync::Arc<Array>>,
-    ) -> Vec<Key> {
+        mut start: Option<&mut HashMap<Key, Value>>,
+    ) -> (Vec<Key>, bool) {
         let mut spill_changes = Vec::new();
+        let mut array_changed = false;
         let mut freed = Vec::new();
         for (key, value) in results {
             let Some(sheet) = wb.sheet_mut(key.0) else { continue };
@@ -789,9 +900,7 @@ impl Calc {
                 } else {
                     self.spill_errors.remove(&key);
                 }
-                if cell.value != value {
-                    cell.value = value;
-                }
+                write_value(start.as_deref_mut(), key, &mut cell.value, value);
             }
         }
         for key in dirty {
@@ -812,6 +921,7 @@ impl Calc {
                     sheet.spill.remove(&cell);
                 }
                 sheet.spill_ranges.remove(&key.1);
+                array_changed = true;
             }
             let mut changed_range = old;
             if let Some(array) = new {
@@ -848,7 +958,7 @@ impl Calc {
                         }
                         sheet.spill_ranges.remove(&o);
                         if let Some(cell) = sheet.cells.get_mut(o) {
-                            cell.value = Value::Error(CellError::Spill);
+                            write_value(start.as_deref_mut(), (key.0, o), &mut cell.value, Value::Error(CellError::Spill));
                             self.spill_errors.insert((key.0, o));
                         }
                         spill_changes.push((key.0, o));
@@ -858,7 +968,8 @@ impl Calc {
                 }
                 if blocked {
                     if let Some(cell) = sheet.cells.get_mut(key.1) {
-                        cell.value = Value::Error(CellError::Spill);
+                        // The round read the value its evaluation gave; `#SPILL!` from here on.
+                        array_changed |= write_value(start.as_deref_mut(), *key, &mut cell.value, Value::Error(CellError::Spill));
                         self.spill_errors.insert(*key);
                     }
                     let mut blocked_dependents = Vec::new();
@@ -866,6 +977,7 @@ impl Calc {
                     spill_changes.extend(blocked_dependents.into_iter().filter(|dependent| dependent != key));
                 } else {
                     fill_spill(sheet, key.1, range, array);
+                    array_changed = true;
                     changed_range = Some(changed_range.map_or(range, |previous| previous.union(&range)));
                 }
             }
@@ -888,8 +1000,23 @@ impl Calc {
         for (sheet_index, range) in freed {
             spill_changes.extend(self.unblock_candidates(wb, sheet_index, range.end));
         }
-        spill_changes
+        (spill_changes, array_changed)
     }
+}
+
+/// Writes `value` into a cell's `slot` when it differs, and says whether it did. Under iterative
+/// calculation (`start` given), the value the cell held before the calculation is kept in `start`
+/// the first time the calculation changes it, so each round iterates a loop from the values its
+/// members held before the calculation (`PassHost::previous`), however many rounds wrote them.
+fn write_value(start: Option<&mut HashMap<Key, Value>>, key: Key, slot: &mut Value, value: Value) -> bool {
+    if *slot == value {
+        return false;
+    }
+    let old = std::mem::replace(slot, value);
+    if let Some(start) = start {
+        start.entry(key).or_insert(old);
+    }
+    true
 }
 
 // Owner scans done by `write_back`, to check that disjoint spills never walk every owner.

@@ -11,9 +11,11 @@ use gridcraft_formula::Expr;
 /// whatever order they come in, with bounded stack.
 const MAX_NESTED: usize = 64;
 
-/// Formula evaluations iterative calculation may spend on one recalculation (passes × formulas
-/// evaluated again), however high Maximum Iterations is.
-const MAX_ITERATION_WORK: usize = 10_000_000;
+/// Formula evaluations iterative calculation may spend in one round of a recalculation (passes ×
+/// formulas evaluated again), however high Maximum Iterations is. Each round that meets a loop has
+/// this bound and the maximum count anew, so a recalculation spends at most `ROUNDS` times it
+/// (`Calc::run`).
+pub(super) const MAX_ITERATION_WORK: usize = 10_000_000;
 /// Most definition text, in bytes, whose parsed formulas a [`PassHost`] keeps, for the one round
 /// of a recalculation it serves. A parsed formula takes about a hundred times its text, so a
 /// workbook of many long names would otherwise hold gigabytes for the round; past this, about
@@ -46,6 +48,13 @@ pub(super) struct PassHost<'a> {
     rng: &'a mut u64,
     /// Who held a spill before the calculation; unset: every formula did (reading order decides).
     pub(super) standing: Option<&'a super::Standing>,
+    /// This is the first round of the calculation, where a stored spill whose owner is
+    /// recalculated in the round doesn't block another array ([`spill_blocked`]): the owner lays
+    /// its array out again, as in a full recalculation, which clears the stored spills first.
+    pub(super) first_round: bool,
+    /// What the cells the calculation has written held before it (`Calc::run`), which iterative
+    /// calculation reads a loop member's previous value from ([`PassHost::previous`]).
+    pub(super) start: Option<&'a HashMap<Key, Value>>,
     now: f64,
     cycle: bool,
     pub(super) cycles: Vec<Key>,
@@ -135,6 +144,8 @@ impl<'a> PassHost<'a> {
             used: HashMap::default(),
             rng,
             standing: None,
+            first_round: false,
+            start: None,
             now,
             cycle: false,
             cycles: vec![],
@@ -209,9 +220,15 @@ fn spill_hits_overlap(index: &SpillIndex, sheet: usize, hits: &[CellRef], range:
 
 /// Whether an array result at `k` can't spill: it is in a table (a one-value result is shown
 /// there, as in Excel), or its area runs off the sheet,
-/// overlaps merged cells, holds other cells, or the spill of another formula that outranks it on
-/// a cell they share (see `Standing`; unless that formula is recalculated in this pass, and so
-/// may spill elsewhere now). A spill it outranks gives way to it when written back.
+/// overlaps merged cells, holds other cells (a value, a formula or Python code), or the spill of
+/// another formula that outranks it on a cell they share (see `Standing`), as the sheet held them
+/// before this round: from the second round of a calculation on, the rule `spill_is_blocked`
+/// applies at write-back, applied to that earlier state. In the first round, the stored spill of a
+/// formula or Python cell recalculated in that round doesn't block, since its owner lays its array
+/// out again, as a full recalculation does ([`PassHost::first_round`]). A spill it outranks gives
+/// way to it when written back. Write-back also settles the arrays of this round against each
+/// other, in its own order, which this can't see: an array new in this round that meets another
+/// new one is unblocked here and blocked there, and its readers wait one more round.
 fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
     let Some(sh) = host.wb.sheet(sheet) else { return false };
     let end =
@@ -223,11 +240,11 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
     let spilled_over = |c: CellRef| {
         !own.is_some_and(|o| o.contains(c))
             && sh.spill_ranges.iter().any(|(o, r)| {
-                // A formula or Python cell recalculated in this pass lays its array out again.
+                // In the first round, a formula or Python cell recalculated in it lays its array
+                // out again.
                 *o != anchor
                     && r.contains(c)
-                    && !host.exprs.contains_key(&(sheet, *o))
-                    && !host.python.contains_key(&(sheet, *o))
+                    && !(host.first_round && (host.exprs.contains_key(&(sheet, *o)) || host.python.contains_key(&(sheet, *o))))
                     && standing.outranks_at(((sheet, *o), Some(*r)), ((sheet, anchor), own.copied()), c)
             })
     };
@@ -235,7 +252,7 @@ fn spill_blocked(host: &PassHost<'_>, (sheet, anchor): Key, a: &Array) -> bool {
         || end.col >= gridcraft_core::MAX_COLS
         || sh.merges.iter().any(|m| m.intersects(&range))
         || (a.data.len() > 1 && sh.tables.iter().any(|t| t.range.contains(anchor)))
-        || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && (!cell.value.is_empty() || cell.formula.is_some()))
+        || sh.cells.iter_range(range).any(|(c, cell)| c != anchor && cell.has_content())
         || sh.spill.range(range.start..=range.end).any(|(c, _)| range.contains(*c) && spilled_over(*c))
 }
 
@@ -529,12 +546,19 @@ impl PassHost<'_> {
         v
     }
 
-    /// A formula's previous value for iterative calculation: from the last iteration, else the
-    /// value it shows. Blank, and the `#CIRC!` of a loop calculated with iteration off, are 0.
+    /// A formula's previous value for iterative calculation: from the last iteration of this
+    /// round, else the value it held before the calculation (`start`, or the value it shows when
+    /// the calculation hasn't changed it). Every round that reaches a loop therefore iterates it
+    /// from the same values, and convergence is judged from there, so a calculation moves a loop by
+    /// one batch of the maximum count, the last round's result standing. Blank, and the `#CIRC!` of
+    /// a loop calculated with iteration off, are 0.
     fn previous(&self, k: Key) -> Value {
         let v = match self.prev.get(&k) {
             Some(v) => v.clone(),
-            None => self.wb.sheet(k.0).map(|s| s.value(k.1)).unwrap_or_default(),
+            None => match self.start.and_then(|start| start.get(&k)) {
+                Some(v) => v.clone(),
+                None => self.wb.sheet(k.0).map(|s| s.value(k.1)).unwrap_or_default(),
+            },
         };
         if matches!(v, Value::Empty | Value::Error(CellError::Circ)) { Value::Number(0.0) } else { v }
     }
@@ -557,12 +581,13 @@ impl PassHost<'_> {
     /// formulas that read a previous value (the loops and what depends on them) are evaluated
     /// again in the same order, each pass starting from the last one's values and reading what it
     /// has already produced (Gauss-Seidel), until no formula on a loop changes by `max_change` or
-    /// more, or after `max_iterations` passes in all. Returns the number of passes.
-    pub(super) fn iterate_loops(&mut self, order: &[Key], max_iterations: u32, max_change: f64) -> u32 {
+    /// more, or after `max_iterations` passes in all, or once the passes would evaluate more than
+    /// `max_work` formulas. Returns the number of passes.
+    pub(super) fn iterate_loops(&mut self, order: &[Key], max_iterations: u32, max_change: f64, max_work: usize) -> u32 {
         let again: Vec<Key> = order.iter().copied().filter(|k| self.tainted.contains(k)).collect();
         let set: HashSet<Key> = again.iter().copied().collect();
         // Bounds the work whatever Maximum Iterations says.
-        let max_passes = u32::try_from(MAX_ITERATION_WORK / again.len().max(1)).unwrap_or(u32::MAX).max(1);
+        let max_passes = u32::try_from(max_work / again.len().max(1)).unwrap_or(u32::MAX).max(1);
         let mut passes = 1u32;
         while passes < max_iterations.min(max_passes) && !self.converged(max_change) {
             self.prev = again.iter().filter_map(|k| self.results.remove(k).map(|v| (*k, v))).collect();

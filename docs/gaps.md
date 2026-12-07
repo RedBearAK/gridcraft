@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-11-18 · **Change:** minor (§2: defined names are static precedents; earlier: §14: page breaks in Normal view; earlier: `cargo xtask bench`: measured recalc baselines; earlier: File › Print › Settings: Print Selection; earlier: §5: Arabic PDF output preserves cell direction, joined glyphs and RTL sheet geometry; earlier: §17: equations; earlier: §13: Solver Sensitivity report; earlier: §4: chart resizing is no longer a gap; earlier: §13: Analysis ToolPak has all 19 tools; earlier: §4: chart data tables implemented with XLSX round-trip and print/PDF; earlier: §13: Solver Options; earlier: §13: Solver Load/Save Model and Reset All) · **Target:** Microsoft Excel (Microsoft 365)
+> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-12-08 · **Change:** minor (§2: iterative calculation moves a loop by one batch per calculation; earlier: §2: dynamic formulas run until quiet after a round that changes an array; earlier: §2: defined names are static precedents; earlier: §14: page breaks in Normal view; earlier: `cargo xtask bench`: measured recalc baselines; earlier: File › Print › Settings: Print Selection; earlier: §5: Arabic PDF output preserves cell direction, joined glyphs and RTL sheet geometry; earlier: §17: equations; earlier: §13: Solver Sensitivity report; earlier: §4: chart resizing is no longer a gap; earlier: §13: Analysis ToolPak has all 19 tools; earlier: §4: chart data tables implemented with XLSX round-trip and print/PDF; earlier: §13: Solver Options; earlier: §13: Solver Load/Save Model and Reset All) · **Target:** Microsoft Excel (Microsoft 365)
 
 
 Every known shortfall against Excel, one entry each, ranked by user impact (what blocks someone
@@ -44,15 +44,50 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
   recalculates 2 formulas in about 1 s instead of 49,098 in ~295 s; a lookup-heavy workbook of
   41,232 formulas is opened, edited three times and saved in ~22 s instead of ~143 s, and a one-cell
   edit recalculates 2 formulas in about 1 s instead of 37,401 in ~34 s (measured 2026-12-09 against
-  main `eef35f26`; main's one-cell edit figures are from 2026-11-18). When another formula reads a formula's
-  spill cells through a defined name, the name now behaves as a direct reference does: a loop of
-  that shape runs to the round limit, where main stops after two evaluations. Such a loop is
-  wrong on both (#4470), and the follow-up reports it as a circular reference. A known regression:
-  when an array is laid out in a later round of a calculation because
-  its condition reads a cell through a name, a dynamic formula (INDIRECT, OFFSET) that read the
-  array's cells earlier keeps a stale value until a full recalculation, where main gives the
-  settled one; main leaves a direct reference stale in the same shape (#4469). Still
+  main `eef35f26`; main's one-cell edit figures are from 2026-11-18). Still
   single-threaded, and cached values are still ignored on open.
+- **Calculation rounds:** when a round of a
+  calculation changes an array (lays it out, moves, resizes or removes it, gives it other values,
+  blocks it) and leaves nothing else to calculate, every dynamic formula (INDIRECT, OFFSET, the
+  volatile functions) runs once more with what reads it, until a round changes no array or the
+  round limit is reached, after an edit and in a full recalculation alike: one that read the
+  array's cells before they changed reads them again (#4469). A calculation that stops before the
+  limit is settled. Arrays that change in every round (drawn from random numbers, or on a loop
+  through INDIRECT that doesn't converge) run to the limit; their formulas draw again in each
+  round. From the second round of a calculation on, evaluation decides whether an array is
+  blocked by the rule write-back applies, against the cells, Python cells and spills the sheet
+  holds before the round is written back, even when the array in the way is recalculated in the
+  same round (#5232); in the first round, an array recalculated in that round gives its cells up,
+  as on main and in a full recalculation. Two arrays that overlap and both run in every round
+  settle in a round or two, and a formula that reads the anchor that loses
+  reads `#SPILL!`, as in Excel, where main gave it the first element of the array when both
+  arrays were recalculated in the same round (main gives `#SPILL!` too when only one is, as in
+  Excel's recipe B1 `=SEQUENCE(2)`, A2 `=SEQUENCE(1,2)`, D1 `=A2`). When an edit
+  makes arrays trade cells, the one taking cells the other gives up waits a round for them. The
+  clock is read once per
+  calculation. Under iterative calculation each round iterates its loops before its arrays are
+  written back, from the values their members held before the calculation and with the full
+  maximum iterations (and bound on their work), and the last round's result stands: a
+  calculation moves a loop by one batch of the maximum iterations however many rounds reach it,
+  as Excel does. A loop that never converges moves by the count once per calculation (main moved
+  such loops by two counts per edit in the cases measured), a running total at Maximum Iterations
+  1 adds once per calculation, and a loop through a dynamic formula that feeds an array gives it
+  the same values in each round, so the calculation goes quiet. The spill cells of a loop member
+  that is itself an array are still read as the round before wrote them, so they move once per
+  round (8 per edit where Excel moves them by the count, as it does the anchor) and such a loop
+  runs to the round limit (#4470). Manual calculation's edit pass keeps the one retry of the
+  dynamic formulas; iterative calculation no longer has it.
+  When another formula reads a formula's spill cells through a defined name, the name is a static
+  reference to them, as a direct reference is, and a loop of that shape runs to the round limit.
+  Such loops are unsettled; Excel reports them as circular references, and how GridCraft should
+  report them is still open (#4470). A formula reading cells of its own array, directly or
+  (with iterative calculation off) through a name, a LET variable or a named LAMBDA, is static and calculated as Excel calculates it
+  on entry, reading those cells empty; Excel then treats it as a circular reference and never
+  recalculates it, where GridCraft evaluates it again when a cell it reads changes and reads its
+  own previous values there (the follow-up, #4470). With iterative calculation on, one reading
+  its own array through a name or LET is dynamic and changes its array in every round, so each
+  edit runs to the round limit, recalculating every name reader in each round, and its values
+  climb by up to 8 steps per edit where main's climb by its one retry (#4470).
 - **Impact:** finance and data users routinely have big workbooks.
 - **Estimate:** 25–40 h. [target-app-parity.md](target-app-parity.md#performance), [hardware-parity.md](hardware-parity.md)
 
@@ -212,6 +247,8 @@ No alpha blockers: every core workflow passes the [alpha gate](roadmap.md#alpha-
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | §2: under iterative calculation a calculation moves a loop by one batch of the maximum iterations, from the values before it, however many rounds reach it; the spill cells of a loop member that is itself an array still move once per round |
+| 2026-12-06 | minor | §2: after a round that changes an array and leaves nothing else to calculate, the dynamic formulas run again until no array changes or the round limit is reached (#4469); the clock is read once per calculation; evaluation decides whether an array is blocked by write-back's rule, so overlapping arrays that run in every round settle and readers of the anchor that loses read `#SPILL!` (#5232); loops through INDIRECT that don't converge run to the round limit |
 | 2026-11-18 | minor | §2: names as static precedents, per-round name parse cache; remeasured 2026-12-09: ~320 s → ~160 s open, ~295 s → about 1 s edit on a LAMBDA-heavy workbook of 51,014 formulas (main's edit figure from 2026-11-18) |
 | 2026-11-03 | minor | §9: key-tip sequences cover permanent ribbon tabs; Table Design, Chart Design and Header & Footer remain unbound |
 | 2026-11-02 | minor | §17: equations (Insert › Equation, LaTeX source, gallery, editor) |

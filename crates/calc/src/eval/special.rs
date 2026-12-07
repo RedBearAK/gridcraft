@@ -760,12 +760,15 @@ fn bounding_boxes(areas: &[Area]) -> Vec<Area> {
 ///    or call to a function not built in: an area the evaluator may cut to the used range
 ///    ([`may_be_cut`]), and SUBTOTAL or AGGREGATE with plain references past their cell budget
 ///    (the list on [`precedents`]).
-///    Two known shapes are exceptions. A dynamic formula (INDIRECT, OFFSET) that read an array's
-///    cells before a later round of the same calculation laid the array out keeps a stale value
-///    until a full recalculation: the known regression of names as static precedents, which main
-///    shows for a direct reference (#4469). And when another formula reads an array's spill
-///    cells through a name, the name behaves as a direct reference does: a loop of that shape runs
-///    to the round limit, where main stops after two evaluations; it is wrong on both (#4470).
+///    A static name reader runs only from the round its precedents change, so an array it leads
+///    to can be laid out in a late round of a calculation; a dynamic formula (INDIRECT, OFFSET)
+///    that read the array's cells before that round runs again, as every dynamic formula does
+///    after a round that changed an array (run until quiet, `Calc::run` in `recalc.rs`), as it
+///    does when direct references lead to the array (#4469). One known shape gives values a
+///    dynamic formula wouldn't: when another formula reads an array's spill cells through a name,
+///    the name is a static reference to them, as a direct reference is, and a loop of that shape
+///    runs to the round limit. Its values are unsettled; Excel reports such a loop as a circular
+///    reference (#4470).
 /// 2. A name's [`Summary`] doesn't depend on the use that resolved it: whether the use sits in a
 ///    range's operand is applied at each use, from the summary.
 ///    Where the order of resolution matters (a chain cut at [`NAME_DEPTH`], a cycle), the summary

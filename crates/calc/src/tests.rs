@@ -6,6 +6,8 @@ use crate::Calc;
 mod iterative_names;
 mod name_forms;
 mod names;
+mod settle;
+mod spill_blocked;
 
 fn c(s: &str) -> CellRef {
     CellRef::parse(s).unwrap()
@@ -58,6 +60,16 @@ fn full_recalc_differences(t: &T) -> Vec<String> {
     let mut full = t.wb.clone();
     Calc::new().recalc_all(&mut full);
     value_differences(&t.wb, &full, "full recalculation")
+}
+
+/// Whether the loops `t` lists differ from those a full recalculation of a copy lists, in any
+/// order.
+fn circular_differs(t: &T) -> bool {
+    let mut full = t.wb.clone();
+    let mut calc = Calc::new();
+    calc.recalc_all(&mut full);
+    let listed = |list: &[(usize, CellRef)]| list.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    listed(&t.calc.circular) != listed(&calc.circular)
 }
 
 #[test]
