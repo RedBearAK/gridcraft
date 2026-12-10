@@ -7,6 +7,7 @@ mod iterative_names;
 mod name_forms;
 mod names;
 mod settle;
+mod settling;
 mod spill_blocked;
 
 fn c(s: &str) -> CellRef {
