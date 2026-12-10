@@ -33,9 +33,9 @@ every test `#[ignore]`d. Run one with
 | `settling/probe_mirror.rs` | The dirty-anchor recipe with the owner after the anchor in row-major order. |
 | `settling/probe_rounds.rs` | Rounds and agreement with a full recalculation for overlapping arrays, dynamic (#5232's shapes) and static. |
 | `xtask/settling/counters.py` | Patches `crates/calc/src/recalc/pass_host.rs` to count the first-round exemption deciding a cell (`ENUM_EXEMPT_FIRED`) and a recalculated owner's stored spill blocking an anchor from round two on (`ENUM_LATER_BLOCKS`); point the harness's `counters()` at them after patching. Usage: `counters.py <pass_host.rs> <python-test expression>`. |
-| `xtask/settling/mutants.sh` | Builds the harness against a mutant of the exemption line (`noexempt`, `everyround`, `nopython`, `noexprs`), copies the test binary out and restores the file. Its paths are those of the original scratch setup; edit them first. |
+| `xtask/settling/mutants.sh` | Builds the harness against a mutant of the exemption line (`noexempt`, `everyround`, `nopython`, `noexprs`), copies the test binary out and restores the file. Environment: `SETTLING_WORKTREE` (checkout to mutate; default the repo the script sits in), `SETTLING_TARGET_DIR` (cargo target dir; default `CARGO_TARGET_DIR`, else `${TMPDIR:-/tmp}/settling-target`), `SETTLING_OUT` (logs and `bins/`; default `${TMPDIR:-/tmp}/settling-out`). |
 | `xtask/settling/classify.py` | Groups the TSV findings of one run against another (`main-differs`, `main-matches`, `main-limit`) with examples. Usage: `classify.py head.tsv[,more] main.tsv[,more]`. |
-| `xtask/settling/run2319.sh` | Runs a harness binary at one and four threads with `GRIDCRAFT_PARALLEL_MIN=1`. Paths as in `mutants.sh`. |
+| `xtask/settling/run2319.sh` | Runs a harness binary at one and four threads with `GRIDCRAFT_PARALLEL_MIN=1`. Takes `SETTLING_OUT` as `mutants.sh` does (it reads `bins/head-2319-v4.bin` there). |
 
 ## Harness knobs (environment)
 
